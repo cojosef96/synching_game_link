@@ -4,15 +4,25 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Xml;
 
+[assembly: AssemblyTitle("Save Sync Linker")]
+[assembly: AssemblyProduct("Save Sync Linker")]
+[assembly: AssemblyVersion(SaveSyncLinker.Program.Version + ".0")]
+[assembly: AssemblyFileVersion(SaveSyncLinker.Program.Version + ".0")]
+[assembly: AssemblyInformationalVersion(SaveSyncLinker.Program.Version)]
+
 namespace SaveSyncLinker
 {
     internal static class Program
     {
+        // Release version. Bump this and add a CHANGELOG.md entry for each release.
+        public const string Version = "1.0.1";
+
         [STAThread]
         private static void Main()
         {
@@ -39,14 +49,17 @@ namespace SaveSyncLinker
         private readonly Button openTargetButton;
         private readonly CheckBox addSyncthingBox;
         private readonly CheckBox deleteBackupBox;
+        private readonly CheckedListBox folderList;
+        private readonly Button linkChosenButton;
+        private readonly Button refreshFoldersButton;
         private readonly Label statusLabel;
 
         public MainForm()
         {
-            Text = "Save Sync Linker";
+            Text = "Save Sync Linker v" + Program.Version;
             StartPosition = FormStartPosition.CenterScreen;
-            Size = new Size(860, 690);
-            MinimumSize = new Size(760, 610);
+            Size = new Size(860, 860);
+            MinimumSize = new Size(760, 780);
             Font = new Font("Segoe UI", 10f);
 
             var saveLabel = NewLabel("Save location", 18, 22, 120);
@@ -62,12 +75,17 @@ namespace SaveSyncLinker
 
             var syncLabel = NewLabel("Syncthing folder", 18, 62, 120);
             syncRootBox = NewTextBox(145, 60, 535);
-            syncRootBox.Text = @"C:\synching";
+            syncRootBox.Text = TryResolveSyncRoot(@"C:\synching");
             syncRootBox.TextChanged += delegate { UpdateTargetPreview(); };
+            syncRootBox.Leave += delegate { RefreshFolderList(); };
 
             browseSyncButton = NewButton("Browse", 695, 58, 100, 30);
             browseSyncButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            browseSyncButton.Click += delegate { BrowseForFolder(syncRootBox); };
+            browseSyncButton.Click += delegate
+            {
+                BrowseForFolder(syncRootBox);
+                RefreshFolderList();
+            };
 
             var folderNameLabel = NewLabel("Folder name", 18, 102, 120);
             folderNameBox = NewTextBox(145, 100, 650);
@@ -105,16 +123,32 @@ namespace SaveSyncLinker
                 }
             };
 
+            var folderListLabel = NewLabel("Synced folders (checked = linked on this PC)", 18, 336, 500);
+
+            folderList = new CheckedListBox();
+            folderList.Location = new Point(18, 362);
+            folderList.Size = new Size(777, 190);
+            folderList.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            folderList.CheckOnClick = true;
+            folderList.HorizontalScrollbar = true;
+            folderList.ItemCheck += FolderList_ItemCheck;
+
+            linkChosenButton = NewButton("Link all chosen folders", 18, 560, 210, 34);
+            linkChosenButton.Click += LinkChosenButton_Click;
+
+            refreshFoldersButton = NewButton("Refresh", 240, 560, 100, 34);
+            refreshFoldersButton.Click += delegate { RefreshFolderList(); };
+
             logBox = new TextBox();
-            logBox.Location = new Point(18, 340);
-            logBox.Size = new Size(777, 250);
+            logBox.Location = new Point(18, 606);
+            logBox.Size = new Size(777, 154);
             logBox.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             logBox.Multiline = true;
             logBox.ReadOnly = true;
             logBox.ScrollBars = ScrollBars.Vertical;
 
             statusLabel = new Label();
-            statusLabel.Location = new Point(18, 625);
+            statusLabel.Location = new Point(18, 795);
             statusLabel.Size = new Size(777, 24);
             statusLabel.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
 
@@ -134,10 +168,15 @@ namespace SaveSyncLinker
             Controls.Add(deleteBackupBox);
             Controls.Add(runButton);
             Controls.Add(openTargetButton);
+            Controls.Add(folderListLabel);
+            Controls.Add(folderList);
+            Controls.Add(linkChosenButton);
+            Controls.Add(refreshFoldersButton);
             Controls.Add(logBox);
             Controls.Add(statusLabel);
 
             UpdateTargetPreview();
+            RefreshFolderList();
         }
 
         private static Label NewLabel(string text, int x, int y, int width)
@@ -247,16 +286,341 @@ namespace SaveSyncLinker
             finally
             {
                 runButton.Enabled = true;
+                RefreshFolderList();
             }
+        }
+
+        private void FolderList_ItemCheck(object sender, ItemCheckEventArgs e)
+        {
+            var entry = folderList.Items[e.Index] as SyncedFolderEntry;
+            if (entry == null)
+            {
+                return;
+            }
+
+            if (entry.IsLinked)
+            {
+                e.NewValue = CheckState.Checked;
+            }
+            else if (!entry.CanLink)
+            {
+                e.NewValue = CheckState.Unchecked;
+            }
+        }
+
+        private void RefreshFolderList()
+        {
+            folderList.Items.Clear();
+
+            string root;
+            try
+            {
+                root = ResolveSyncRoot(syncRootBox.Text);
+            }
+            catch
+            {
+                return;
+            }
+
+            if (!Directory.Exists(root))
+            {
+                return;
+            }
+
+            Dictionary<string, string> locations;
+            try
+            {
+                locations = SavingLocations.Load(root);
+            }
+            catch (Exception ex)
+            {
+                Log("Could not read " + SavingLocations.FileName + ": " + ex.Message);
+                locations = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            }
+
+            string[] directories = Directory.GetDirectories(root);
+            Array.Sort(directories, StringComparer.OrdinalIgnoreCase);
+            foreach (string directory in directories)
+            {
+                string name = Path.GetFileName(directory);
+                if (name.StartsWith("."))
+                {
+                    continue;
+                }
+
+                var entry = new SyncedFolderEntry();
+                entry.Name = name;
+                entry.SyncedFolder = directory;
+
+                string saveLocation;
+                if (!locations.TryGetValue(name, out saveLocation) || String.IsNullOrWhiteSpace(saveLocation))
+                {
+                    entry.Status = "no save location in " + SavingLocations.FileName;
+                }
+                else
+                {
+                    entry.SaveLocation = saveLocation;
+                    if (IsDirectoryLink(saveLocation))
+                    {
+                        string target = GetDirectoryLinkTargetWithDir(NormalizeFolderPath(saveLocation));
+                        if (PathsEqual(target, directory))
+                        {
+                            entry.IsLinked = true;
+                            entry.Status = "linked";
+                        }
+                        else
+                        {
+                            entry.Status = "already a link to " + (target.Length == 0 ? "an unknown target" : target) + " (left unchanged)";
+                        }
+                    }
+                    else
+                    {
+                        entry.CanLink = true;
+                        entry.Status = Directory.Exists(saveLocation) ? "not linked (local folder will be kept as backup)" : "not linked";
+                    }
+                }
+
+                folderList.Items.Add(entry, entry.IsLinked);
+            }
+        }
+
+        private void LinkChosenButton_Click(object sender, EventArgs e)
+        {
+            var chosen = new List<SyncedFolderEntry>();
+            foreach (object item in folderList.CheckedItems)
+            {
+                var entry = item as SyncedFolderEntry;
+                if (entry != null && entry.CanLink && !entry.IsLinked)
+                {
+                    chosen.Add(entry);
+                }
+            }
+
+            if (chosen.Count == 0)
+            {
+                MessageBox.Show(this, "Check at least one folder that is not linked yet.", "Nothing to link", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var summary = new StringBuilder();
+            summary.AppendLine("These save locations will be linked to the synced folders:");
+            summary.AppendLine();
+            foreach (SyncedFolderEntry entry in chosen)
+            {
+                summary.AppendLine(entry.Name + "  ->  " + entry.SaveLocation);
+            }
+            summary.AppendLine();
+            summary.AppendLine("Nothing inside the sync folder is changed. If a local save folder already exists, it is renamed to a backup next to it.");
+
+            if (MessageBox.Show(this, summary.ToString(), "Link chosen folders?", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
+            {
+                return;
+            }
+
+            linkChosenButton.Enabled = false;
+            runButton.Enabled = false;
+            logBox.Clear();
+            int failed = 0;
+
+            foreach (SyncedFolderEntry entry in chosen)
+            {
+                try
+                {
+                    Log("Linking " + entry.Name + "...");
+                    LinkToExistingSyncedFolder(entry.SaveLocation, entry.SyncedFolder);
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    Log("Failed to link " + entry.Name + ": " + ex.Message);
+                }
+            }
+
+            linkChosenButton.Enabled = true;
+            runButton.Enabled = true;
+            RefreshFolderList();
+
+            statusLabel.Text = failed == 0
+                ? "Linked " + chosen.Count + " folder(s)."
+                : "Linked " + (chosen.Count - failed) + " folder(s), " + failed + " failed. See the log.";
+        }
+
+        // Links a save location to a synced folder that already exists, without writing anything into the sync folder.
+        private void LinkToExistingSyncedFolder(string saveLocation, string syncedFolder)
+        {
+            string link = NormalizeFolderPath(saveLocation);
+
+            if (!Directory.Exists(syncedFolder))
+            {
+                throw new InvalidOperationException("The synced folder does not exist: " + syncedFolder);
+            }
+
+            if (IsDirectoryLink(link))
+            {
+                string existingTarget = GetDirectoryLinkTargetWithDir(link);
+                if (PathsEqual(existingTarget, syncedFolder))
+                {
+                    Log("Already linked: " + link);
+                    return;
+                }
+
+                throw new InvalidOperationException("The save location is already a link to " + existingTarget + ". It was left unchanged.");
+            }
+
+            if (File.Exists(link))
+            {
+                throw new InvalidOperationException("A file exists at the save location: " + link);
+            }
+
+            if (Directory.Exists(link))
+            {
+                string backup = GetBackupPath(link);
+                Log("Renaming existing local save folder to backup: " + backup);
+                Directory.Move(link, backup);
+
+                try
+                {
+                    Log(BuildMklinkCommand(link, syncedFolder));
+                    CreateDirectorySymlink(link, syncedFolder);
+                }
+                catch
+                {
+                    if (!Directory.Exists(link) && Directory.Exists(backup))
+                    {
+                        Directory.Move(backup, link);
+                        Log("Link creation failed. The original folder was restored from backup.");
+                    }
+
+                    throw;
+                }
+
+                Log("Backup kept at: " + backup);
+            }
+            else
+            {
+                string parent = Path.GetDirectoryName(link);
+                if (!String.IsNullOrEmpty(parent))
+                {
+                    Directory.CreateDirectory(parent);
+                }
+
+                Log(BuildMklinkCommand(link, syncedFolder));
+                CreateDirectorySymlink(link, syncedFolder);
+            }
+
+            Log("Linked: " + link);
+        }
+
+        private void RecordSavingLocation(string syncRoot, string folderName, string saveLocation)
+        {
+            try
+            {
+                SavingLocations.Set(syncRoot, folderName, saveLocation);
+                Log("Recorded save location in " + SavingLocations.FileName + ".");
+            }
+            catch (Exception ex)
+            {
+                Log("Could not update " + SavingLocations.FileName + ": " + ex.Message);
+            }
+        }
+
+        private static bool IsDirectoryLink(string path)
+        {
+            try
+            {
+                FileAttributes attributes = File.GetAttributes(NormalizeFolderPath(path));
+                return (attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint &&
+                       (attributes & FileAttributes.Directory) == FileAttributes.Directory;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string TryResolveSyncRoot(string path)
+        {
+            try
+            {
+                return ResolveSyncRoot(path);
+            }
+            catch
+            {
+                return path;
+            }
+        }
+
+        // If the typed sync folder does not exist, use an existing sibling folder whose name differs only by a small typo
+        // (for example C:\synching -> C:\syncthing), so a misspelling never creates a second sync folder.
+        private static string ResolveSyncRoot(string path)
+        {
+            string full = NormalizeFolderPath(path);
+            if (Directory.Exists(full))
+            {
+                return full;
+            }
+
+            string parent = Path.GetDirectoryName(full);
+            string name = Path.GetFileName(full);
+            if (String.IsNullOrEmpty(parent) || String.IsNullOrEmpty(name) || !Directory.Exists(parent))
+            {
+                return full;
+            }
+
+            int maxDistance = Math.Min(2, Math.Max(1, name.Length / 4));
+            string best = null;
+            int bestDistance = Int32.MaxValue;
+            foreach (string candidate in Directory.GetDirectories(parent))
+            {
+                int distance = EditDistance(name.ToLowerInvariant(), Path.GetFileName(candidate).ToLowerInvariant());
+                if (distance <= maxDistance && distance < bestDistance)
+                {
+                    best = candidate;
+                    bestDistance = distance;
+                }
+            }
+
+            return best ?? full;
+        }
+
+        private static int EditDistance(string first, string second)
+        {
+            var previous = new int[second.Length + 1];
+            var current = new int[second.Length + 1];
+            for (int j = 0; j <= second.Length; j++)
+            {
+                previous[j] = j;
+            }
+
+            for (int i = 1; i <= first.Length; i++)
+            {
+                current[0] = i;
+                for (int j = 1; j <= second.Length; j++)
+                {
+                    int cost = first[i - 1] == second[j - 1] ? 0 : 1;
+                    current[j] = Math.Min(Math.Min(current[j - 1] + 1, previous[j] + 1), previous[j - 1] + cost);
+                }
+
+                int[] swap = previous;
+                previous = current;
+                current = swap;
+            }
+
+            return previous[second.Length];
         }
 
         private void SyncSaveFolder(string sourcePath, string syncRoot, string folderName, bool deleteBackup, bool addToSyncthing)
         {
             string source = NormalizeFolderPath(sourcePath);
-            string root = NormalizeFolderPath(syncRoot);
+            string root = ResolveSyncRoot(syncRoot);
             string cleanFolderName = NormalizeFolderName(folderName);
             string destination = GetSyncedFolderDestination(root, cleanFolderName);
             currentSyncedFolder = destination;
+
+            if (!PathsEqual(root, syncRoot))
+            {
+                Log("Sync folder \"" + syncRoot.Trim() + "\" not found. Using closest match: " + root);
+            }
 
             Log("Link location (game save path): " + source);
             Log("Syncthing folder: " + root);
@@ -278,6 +642,7 @@ namespace SaveSyncLinker
             if ((sourceInfo.Attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint)
             {
                 HandleExistingSaveLink(source, root, destination, deleteBackup, addToSyncthing);
+                RecordSavingLocation(root, cleanFolderName, source);
                 return;
             }
 
@@ -346,6 +711,7 @@ namespace SaveSyncLinker
                 Log("Backup kept at: " + backup);
             }
 
+            RecordSavingLocation(root, cleanFolderName, source);
             Log("Done.");
         }
         private void HandleExistingSaveLink(string linkLocation, string syncRoot, string destination, bool deleteBackup, bool addToSyncthing)
@@ -1026,7 +1392,7 @@ namespace SaveSyncLinker
                     return;
                 }
 
-                string root = NormalizeFolderPath(syncRootBox.Text);
+                string root = ResolveSyncRoot(syncRootBox.Text);
                 string folderName = NormalizeFolderName(folderNameBox.Text);
                 currentSyncedFolder = GetSyncedFolderDestination(root, folderName);
                 targetBox.Text = currentSyncedFolder;
@@ -1051,6 +1417,84 @@ namespace SaveSyncLinker
         private void Log(string message)
         {
             logBox.AppendText("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + message + Environment.NewLine);
+        }
+    }
+
+    internal sealed class SyncedFolderEntry
+    {
+        public string Name;
+        public string SyncedFolder;
+        public string SaveLocation;
+        public string Status;
+        public bool IsLinked;
+        public bool CanLink;
+
+        public override string ToString()
+        {
+            string text = Name + "  —  " + Status;
+            if (!String.IsNullOrEmpty(SaveLocation))
+            {
+                text += "  —  " + SaveLocation;
+            }
+            return text;
+        }
+    }
+
+    // saving_location.json lives in the sync root and maps each synced folder name to the game's save location.
+    internal static class SavingLocations
+    {
+        public const string FileName = "saving_location.json";
+
+        public static Dictionary<string, string> Load(string syncRoot)
+        {
+            var locations = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string file = Path.Combine(syncRoot, FileName);
+            if (!File.Exists(file))
+            {
+                return locations;
+            }
+
+            var data = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file)) as Dictionary<string, object>;
+            if (data == null)
+            {
+                throw new InvalidOperationException(FileName + " is not a JSON object: " + file);
+            }
+
+            foreach (KeyValuePair<string, object> pair in data)
+            {
+                string value = pair.Value as string;
+                if (value != null)
+                {
+                    locations[pair.Key] = value;
+                }
+            }
+
+            return locations;
+        }
+
+        public static void Set(string syncRoot, string folderName, string saveLocation)
+        {
+            Dictionary<string, string> locations = Load(syncRoot);
+            locations[folderName] = saveLocation;
+            Save(syncRoot, locations);
+        }
+
+        private static void Save(string syncRoot, Dictionary<string, string> locations)
+        {
+            var serializer = new JavaScriptSerializer();
+            var keys = new List<string>(locations.Keys);
+            keys.Sort(StringComparer.OrdinalIgnoreCase);
+
+            var builder = new StringBuilder();
+            builder.Append("{\n");
+            for (int i = 0; i < keys.Count; i++)
+            {
+                builder.Append("  ").Append(serializer.Serialize(keys[i])).Append(": ").Append(serializer.Serialize(locations[keys[i]]));
+                builder.Append(i < keys.Count - 1 ? ",\n" : "\n");
+            }
+            builder.Append("}\n");
+
+            File.WriteAllText(Path.Combine(syncRoot, FileName), builder.ToString(), new UTF8Encoding(false));
         }
     }
 

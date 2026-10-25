@@ -41,6 +41,20 @@ Link source / real folder: C:\synching\disney_illusion_island_save
 Link location / game path: C:\Users\cojos\AppData\LocalLow\Disney\Disney Illusion Island
 ```
 
+## Saved locations and linking on another PC
+
+Every folder the app links is recorded in `saving_location.json` inside the sync folder (for example `C:\synching\saving_location.json`). It maps each synced folder name to the game's save location:
+
+```json
+{
+  "disney_illusion_island_save": "C:\\Users\\cojos\\AppData\\LocalLow\\Disney\\Disney Illusion Island"
+}
+```
+
+The **Synced folders** list shows every folder in the sync folder. Folders already linked on this PC are checked. Check the ones you want and click **Link all chosen folders** to create their links from `saving_location.json`. This never writes into the sync folder. If a local save folder already exists, it is renamed to a backup next to it before the link is created. Save locations that are already a link to somewhere else are left unchanged.
+
+If the sync folder path has a small typo (for example `C:\synching` vs `C:\syncthing`), the app uses the existing folder with the closest name instead of creating a new one.
+
 ## Syncthing
 
 The **Add sync folder to Syncthing** checkbox is enabled by default. It adds `C:\synching` as a Syncthing folder. If that setup fails, the save link still continues and the warning is written to the log.

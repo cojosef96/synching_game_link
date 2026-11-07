@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.2
+
+- Save locations in `saving_location.json` are now portable: user folders are stored as `%LOCALAPPDATA%`, `%APPDATA%` or `%USERPROFILE%`, so they work on PCs with a different Windows user name.
+- Switch emulator saves (eden/yuzu `nand\user\save\...\<profile id>\<title id>`) store the profile ID as `*`. Linking creates a link under every emulator profile on the PC, so each PC's own profile IDs no longer matter.
+- Switch title save folders default to `switch_save\<title id>`. Folder names can now have subfolders.
+- The **Synced folders** list shows each recorded folder (including nested ones like `switch_save\<title id>`) and how many of its locations are linked on this PC.
+
 ## 1.0.1
 
 - Added `saving_location.json` in the sync folder. It maps each synced folder name to its game save location and is updated every time a folder is linked.

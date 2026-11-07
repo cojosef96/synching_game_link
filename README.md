@@ -47,9 +47,22 @@ Every folder the app links is recorded in `saving_location.json` inside the sync
 
 ```json
 {
-  "disney_illusion_island_save": "C:\\Users\\cojos\\AppData\\LocalLow\\Disney\\Disney Illusion Island"
+  "disney_illusion_island_save": "%USERPROFILE%\\AppData\\LocalLow\\Disney\\Disney Illusion Island",
+  "switch_save\\0400486024DEC000": "%APPDATA%\\eden\\nand\\user\\save\\0000000000000000\\*\\0400486024DEC000"
 }
 ```
+
+Paths under the Windows user folder are stored as `%LOCALAPPDATA%`, `%APPDATA%` or `%USERPROFILE%`, so they work on PCs with a different user name.
+
+### Switch saves (eden / yuzu)
+
+Each emulator profile has its own ID, and the IDs differ between PCs. When you link a game's save folder such as
+
+```text
+%APPDATA%\eden\nand\user\save\0000000000000000\2282C4CE35CF827C1961E5024CD6E312\0400486024DEC000
+```
+
+the folder name defaults to `switch_save\0400486024DEC000`, and the profile ID is stored as `*`. On every PC, the app links that game under **every** emulator profile it finds, all pointing to the same synced folder. Don't play the same game from two profiles at the same time.
 
 The **Synced folders** list shows every folder in the sync folder. Folders already linked on this PC are checked. Check the ones you want and click **Link all chosen folders** to create their links from `saving_location.json`. This never writes into the sync folder. If a local save folder already exists, it is renamed to a backup next to it before the link is created. Save locations that are already a link to somewhere else are left unchanged.
 

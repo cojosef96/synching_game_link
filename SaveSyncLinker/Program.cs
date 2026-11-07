@@ -6,6 +6,7 @@ using System.IO;
 using System.Net;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Xml;
@@ -21,7 +22,7 @@ namespace SaveSyncLinker
     internal static class Program
     {
         // Release version. Bump this and add a CHANGELOG.md entry for each release.
-        public const string Version = "1.0.1";
+        public const string Version = "1.0.2";
 
         [STAThread]
         private static void Main()
@@ -338,49 +339,138 @@ namespace SaveSyncLinker
                 locations = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             }
 
-            string[] directories = Directory.GetDirectories(root);
-            Array.Sort(directories, StringComparer.OrdinalIgnoreCase);
-            foreach (string directory in directories)
+            // Entries are the recorded folders (which may be nested, like switch_save\<title id>) plus any other top-level folder.
+            var names = new List<string>();
+            var savedLocations = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, string> pair in locations)
+            {
+                string name;
+                try
+                {
+                    name = NormalizeFolderName(pair.Key);
+                }
+                catch
+                {
+                    Log("Skipping invalid folder name in " + SavingLocations.FileName + ": " + pair.Key);
+                    continue;
+                }
+
+                savedLocations[name] = pair.Value;
+                names.Add(name);
+            }
+
+            foreach (string directory in Directory.GetDirectories(root))
             {
                 string name = Path.GetFileName(directory);
-                if (name.StartsWith("."))
+                if (name.StartsWith(".") || savedLocations.ContainsKey(name) || HasNestedLocation(savedLocations, name))
                 {
                     continue;
                 }
 
+                names.Add(name);
+            }
+
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+            foreach (string name in names)
+            {
                 var entry = new SyncedFolderEntry();
                 entry.Name = name;
-                entry.SyncedFolder = directory;
+                entry.SyncedFolder = Path.Combine(root, name);
 
                 string saveLocation;
-                if (!locations.TryGetValue(name, out saveLocation) || String.IsNullOrWhiteSpace(saveLocation))
+                if (!savedLocations.TryGetValue(name, out saveLocation) || String.IsNullOrWhiteSpace(saveLocation))
                 {
                     entry.Status = "no save location in " + SavingLocations.FileName;
                 }
                 else
                 {
                     entry.SaveLocation = saveLocation;
-                    if (IsDirectoryLink(saveLocation))
-                    {
-                        string target = GetDirectoryLinkTargetWithDir(NormalizeFolderPath(saveLocation));
-                        if (PathsEqual(target, directory))
-                        {
-                            entry.IsLinked = true;
-                            entry.Status = "linked";
-                        }
-                        else
-                        {
-                            entry.Status = "already a link to " + (target.Length == 0 ? "an unknown target" : target) + " (left unchanged)";
-                        }
-                    }
-                    else
-                    {
-                        entry.CanLink = true;
-                        entry.Status = Directory.Exists(saveLocation) ? "not linked (local folder will be kept as backup)" : "not linked";
-                    }
+                    UpdateEntryStatus(entry);
                 }
 
                 folderList.Items.Add(entry, entry.IsLinked);
+            }
+        }
+
+        private static bool HasNestedLocation(Dictionary<string, string> locations, string folderName)
+        {
+            foreach (string name in locations.Keys)
+            {
+                if (name.StartsWith(folderName + "\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // A saved location can expand to several paths on this PC (one per emulator profile), so the entry is linked
+        // only when every one of them links to the synced folder.
+        private static void UpdateEntryStatus(SyncedFolderEntry entry)
+        {
+            if (!Directory.Exists(entry.SyncedFolder))
+            {
+                entry.Status = "synced folder is not on this PC yet";
+                return;
+            }
+
+            List<string> paths;
+            try
+            {
+                paths = SavePaths.Expand(entry.SaveLocation);
+            }
+            catch (Exception ex)
+            {
+                entry.Status = "invalid save location: " + ex.Message;
+                return;
+            }
+
+            if (paths.Count == 0)
+            {
+                entry.Status = "save location not found on this PC";
+                return;
+            }
+
+            int linked = 0;
+            bool hasLocalFolder = false;
+            string otherTarget = null;
+            foreach (string path in paths)
+            {
+                if (IsDirectoryLink(path))
+                {
+                    string target = GetDirectoryLinkTargetWithDir(path);
+                    if (PathsEqual(target, entry.SyncedFolder))
+                    {
+                        linked++;
+                    }
+                    else
+                    {
+                        otherTarget = target.Length == 0 ? "an unknown target" : target;
+                    }
+                }
+                else
+                {
+                    entry.LinkTargets.Add(path);
+                    hasLocalFolder |= Directory.Exists(path);
+                }
+            }
+
+            string count = paths.Count > 1 ? " (" + paths.Count + " locations)" : "";
+            if (entry.LinkTargets.Count > 0)
+            {
+                entry.CanLink = true;
+                entry.Status = "not linked" + (paths.Count > 1 ? " in " + entry.LinkTargets.Count + " of " + paths.Count + " locations" : "") +
+                               (hasLocalFolder ? " (local folders will be kept as backup)" : "");
+            }
+            else if (otherTarget != null)
+            {
+                entry.Status = "already a link to " + otherTarget + " (left unchanged)";
+            }
+            else
+            {
+                entry.IsLinked = true;
+                entry.Status = "linked" + count;
             }
         }
 
@@ -407,7 +497,10 @@ namespace SaveSyncLinker
             summary.AppendLine();
             foreach (SyncedFolderEntry entry in chosen)
             {
-                summary.AppendLine(entry.Name + "  ->  " + entry.SaveLocation);
+                foreach (string target in entry.LinkTargets)
+                {
+                    summary.AppendLine(entry.Name + "  ->  " + target);
+                }
             }
             summary.AppendLine();
             summary.AppendLine("Nothing inside the sync folder is changed. If a local save folder already exists, it is renamed to a backup next to it.");
@@ -424,15 +517,18 @@ namespace SaveSyncLinker
 
             foreach (SyncedFolderEntry entry in chosen)
             {
-                try
+                foreach (string target in entry.LinkTargets)
                 {
-                    Log("Linking " + entry.Name + "...");
-                    LinkToExistingSyncedFolder(entry.SaveLocation, entry.SyncedFolder);
-                }
-                catch (Exception ex)
-                {
-                    failed++;
-                    Log("Failed to link " + entry.Name + ": " + ex.Message);
+                    try
+                    {
+                        Log("Linking " + entry.Name + " at " + target + "...");
+                        LinkToExistingSyncedFolder(target, entry.SyncedFolder);
+                    }
+                    catch (Exception ex)
+                    {
+                        failed++;
+                        Log("Failed to link " + entry.Name + " at " + target + ": " + ex.Message);
+                    }
                 }
             }
 
@@ -442,7 +538,7 @@ namespace SaveSyncLinker
 
             statusLabel.Text = failed == 0
                 ? "Linked " + chosen.Count + " folder(s)."
-                : "Linked " + (chosen.Count - failed) + " folder(s), " + failed + " failed. See the log.";
+                : "Linked " + chosen.Count + " folder(s) with " + failed + " failed location(s). See the log.";
         }
 
         // Links a save location to a synced folder that already exists, without writing anything into the sync folder.
@@ -511,16 +607,46 @@ namespace SaveSyncLinker
             Log("Linked: " + link);
         }
 
+        // Records the location in its portable form so it works on every PC (see SavePaths.ToPortable).
         private void RecordSavingLocation(string syncRoot, string folderName, string saveLocation)
         {
             try
             {
-                SavingLocations.Set(syncRoot, folderName, saveLocation);
-                Log("Recorded save location in " + SavingLocations.FileName + ".");
+                string portable = SavePaths.ToPortable(saveLocation);
+                SavingLocations.Set(syncRoot, folderName, portable);
+                Log("Recorded save location in " + SavingLocations.FileName + ": " + portable);
             }
             catch (Exception ex)
             {
                 Log("Could not update " + SavingLocations.FileName + ": " + ex.Message);
+            }
+        }
+
+        // Links the same save under every other emulator profile on this PC (the * in the portable location).
+        private void LinkOtherSaveLocations(string linkedLocation, string syncedFolder)
+        {
+            string pattern = SavePaths.ToPortable(linkedLocation);
+            if (pattern.IndexOf('*') < 0)
+            {
+                return;
+            }
+
+            foreach (string location in SavePaths.Expand(pattern))
+            {
+                if (PathsEqual(location, linkedLocation))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    Log("Also linking the save for another profile: " + location);
+                    LinkToExistingSyncedFolder(location, syncedFolder);
+                }
+                catch (Exception ex)
+                {
+                    Log("Could not link " + location + ": " + ex.Message);
+                }
             }
         }
 
@@ -643,6 +769,7 @@ namespace SaveSyncLinker
             {
                 HandleExistingSaveLink(source, root, destination, deleteBackup, addToSyncthing);
                 RecordSavingLocation(root, cleanFolderName, source);
+                LinkOtherSaveLocations(source, destination);
                 return;
             }
 
@@ -712,6 +839,7 @@ namespace SaveSyncLinker
             }
 
             RecordSavingLocation(root, cleanFolderName, source);
+            LinkOtherSaveLocations(source, destination);
             Log("Done.");
         }
         private void HandleExistingSaveLink(string linkLocation, string syncRoot, string destination, bool deleteBackup, bool addToSyncthing)
@@ -1117,21 +1245,28 @@ namespace SaveSyncLinker
                 throw new InvalidOperationException("Enter a folder name for the synced save.");
             }
 
-            string clean = folderName.Trim();
-            if (clean == "." || clean == "..")
+            // A folder name may have subfolders, like switch_save\0100F2C0115B6000.
+            string[] parts = folderName.Trim().Replace('/', '\\').Trim('\\').Split('\\');
+            for (int i = 0; i < parts.Length; i++)
             {
-                throw new InvalidOperationException("Folder name cannot be . or ..");
-            }
-
-            foreach (char c in Path.GetInvalidFileNameChars())
-            {
-                if (clean.IndexOf(c) >= 0)
+                string part = parts[i].Trim();
+                if (part.Length == 0 || part == "." || part == "..")
                 {
-                    throw new InvalidOperationException("Folder name contains an invalid character: " + c);
+                    throw new InvalidOperationException("Folder name cannot have empty, . or .. parts.");
                 }
+
+                foreach (char c in Path.GetInvalidFileNameChars())
+                {
+                    if (part.IndexOf(c) >= 0)
+                    {
+                        throw new InvalidOperationException("Folder name contains an invalid character: " + c);
+                    }
+                }
+
+                parts[i] = part;
             }
 
-            return clean;
+            return String.Join("\\", parts);
         }
 
         private static string CreateDefaultFolderNameFromPath(string sourcePath)
@@ -1144,6 +1279,12 @@ namespace SaveSyncLinker
             try
             {
                 string source = NormalizeFolderPath(sourcePath);
+                string switchFolderName = SavePaths.GetSwitchFolderName(source);
+                if (switchFolderName != null)
+                {
+                    return switchFolderName;
+                }
+
                 string name = new DirectoryInfo(source).Name;
                 if (String.IsNullOrWhiteSpace(name))
                 {
@@ -1428,6 +1569,7 @@ namespace SaveSyncLinker
         public string Status;
         public bool IsLinked;
         public bool CanLink;
+        public readonly List<string> LinkTargets = new List<string>();
 
         public override string ToString()
         {
@@ -1437,6 +1579,100 @@ namespace SaveSyncLinker
                 text += "  —  " + SaveLocation;
             }
             return text;
+        }
+    }
+
+    // Save locations are stored in a form that works on every PC: user folders become %LOCALAPPDATA%, %APPDATA% or
+    // %USERPROFILE%, and the per-PC emulator profile ID (eden/yuzu nand\user\save\<16 hex>\<32 hex>) becomes *,
+    // which expands to every profile on the PC.
+    internal static class SavePaths
+    {
+        public const string SwitchFolder = "switch_save";
+
+        private static readonly Regex EmulatorProfile = new Regex(@"(\\nand\\user\\save\\[0-9A-Fa-f]{16}\\)[0-9A-Fa-f]{32}(?=\\|$)");
+        private static readonly Regex EmulatorTitle = new Regex(@"\\nand\\user\\save\\[0-9A-Fa-f]{16}\\[0-9A-Fa-f]{32}\\([0-9A-Fa-f]{16})$");
+
+        public static string ToPortable(string fullPath)
+        {
+            string path = fullPath.Trim().TrimEnd('\\');
+            path = ReplacePrefix(path, Environment.SpecialFolder.LocalApplicationData, "%LOCALAPPDATA%");
+            path = ReplacePrefix(path, Environment.SpecialFolder.ApplicationData, "%APPDATA%");
+            path = ReplacePrefix(path, Environment.SpecialFolder.UserProfile, "%USERPROFILE%");
+            return EmulatorProfile.Replace(path, "${1}*");
+        }
+
+        // Returns switch_save\<title id> for an emulator title save folder, or null for anything else.
+        public static string GetSwitchFolderName(string fullPath)
+        {
+            Match match = EmulatorTitle.Match(fullPath.TrimEnd('\\'));
+            return match.Success ? SwitchFolder + "\\" + match.Groups[1].Value.ToUpperInvariant() : null;
+        }
+
+        // Expands environment variables and * folder names. A path part after a * does not need to exist yet,
+        // so a game that was never played under a profile still gets a location to link.
+        public static List<string> Expand(string location)
+        {
+            string path = Environment.ExpandEnvironmentVariables(location.Trim().Trim('"')).TrimEnd('\\');
+            var results = new List<string>();
+            if (path.IndexOf('*') < 0)
+            {
+                results.Add(Path.GetFullPath(path));
+                return results;
+            }
+
+            string[] parts = path.Split('\\');
+            var current = new List<string> { parts[0] + "\\" };
+            for (int i = 1; i < parts.Length; i++)
+            {
+                var next = new List<string>();
+                foreach (string directory in current)
+                {
+                    if (parts[i].IndexOf('*') < 0)
+                    {
+                        next.Add(Path.Combine(directory, parts[i]));
+                    }
+                    else if (Directory.Exists(directory))
+                    {
+                        foreach (string match in Directory.GetDirectories(directory, parts[i]))
+                        {
+                            if (Path.GetFileName(match).IndexOf(".SaveSyncBackup_", StringComparison.OrdinalIgnoreCase) < 0)
+                            {
+                                next.Add(match);
+                            }
+                        }
+                    }
+                }
+
+                current = next;
+            }
+
+            foreach (string expanded in current)
+            {
+                results.Add(Path.GetFullPath(expanded));
+            }
+
+            return results;
+        }
+
+        private static string ReplacePrefix(string path, Environment.SpecialFolder folder, string variable)
+        {
+            string prefix = Environment.GetFolderPath(folder).TrimEnd('\\');
+            if (prefix.Length == 0)
+            {
+                return path;
+            }
+
+            if (String.Equals(path, prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return variable;
+            }
+
+            if (path.StartsWith(prefix + "\\", StringComparison.OrdinalIgnoreCase))
+            {
+                return variable + path.Substring(prefix.Length);
+            }
+
+            return path;
         }
     }
 
